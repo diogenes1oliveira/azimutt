@@ -2,7 +2,9 @@
   "compilerOptions": {
     "module": "commonjs",
     "moduleResolution": "node",
-    "lib": ["ES2021"],
+    "lib": [
+      "ES2021"
+    ],
     "target": "ES2021",
     "rootDir": "./src",
     "outDir": "./out",
@@ -16,6 +18,12 @@
     "strict": true,
     "skipLibCheck": true
   },
-  "include": ["src"],
-  "exclude": ["node_modules", "out", "**/*.test.ts"]
+  "include": [
+    "src"
+  ],
+  "exclude": [
+    "node_modules/**/*",
+    "out/**/*",
+    "**/*.test.ts"
+  ]
 }

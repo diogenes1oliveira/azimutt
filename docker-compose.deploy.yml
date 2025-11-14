@@ -1,0 +1,84 @@
+x-net: &x-net
+  networks:
+    - dev
+
+services:
+  postgres:
+    image: postgres:17
+    <<: *x-net
+    command:
+      - postgres
+      - -c
+      - port=${POSTGRES_PORT:-5432}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:${POSTGRES_PORT:-5432}"
+    environment:
+      - POSTGRES_PASSWORD=password
+    healthcheck:
+      test:
+        - CMD
+        - /bin/sh
+        - -c
+        - "timeout 1 bash -c '< /dev/tcp/localhost/${POSTGRES_PORT:-5432}'"
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 2s
+
+  azimutt:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      azimutt-gateway:
+        condition: service_healthy
+    image: ghcr.io/azimuttapp/azimutt:main
+    <<: *x-net
+    ports:
+      - "127.0.0.1:${AZIMUTT_PORT:-15443}:${AZIMUTT_PORT:-15443}"
+    # network_mode: host
+    environment:
+      PHX_SERVER: "true"
+      PHX_HOST: "localhost" # use o host externo verdadeiro
+      PORT: "${AZIMUTT_PORT:-15443}"
+      HOST: localhost
+      SECRET_KEY_BASE: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      DATABASE_URL: "postgresql://postgres:password@postgres:${POSTGRES_PORT:-5432}/postgres"
+      FILE_STORAGE_ADAPTER: "local"
+      AUTH_PASSWORD: "true"
+      GATEWAY_URL: http://localhost:${AZIMUTT_GATEWAY_PORT:-4177}
+      SKIP_ONBOARDING_FUNNEL: "true"
+      SKIP_EMAIL_CONFIRMATION: "true"
+      REQUIRE_EMAIL_CONFIRMATION: "false"
+      REQUIRE_EMAIL_ENDS_WITH: "@localhost.com"
+      ORGANIZATION_DEFAULT_PLAN: free
+      GLOBAL_ORGANIZATION_ALONE: "true"
+      RECAPTCHA: "false"
+
+  azimutt-gateway:
+    image: azimutt-gateway
+    <<: *x-net
+    ports:
+      - "127.0.0.1:${AZIMUTT_GATEWAY_PORT:-4177}:${AZIMUTT_GATEWAY_PORT:-4177}"
+    environment:
+      API_HOST: "0.0.0.0"
+      API_PORT: "${AZIMUTT_GATEWAY_PORT:-4177}"
+      CORS_ALLOW_ORIGIN: "http://localhost:${AZIMUTT_PORT:-15443}"
+      LOG_LEVEL: "info"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - nc
+        - -vzw1
+        - localhost
+        - "${AZIMUTT_GATEWAY_PORT:-4177}"
+      interval: 3s
+      timeout: 2s
+      retries: 2
+      start_period: 2s
+
+networks:
+  dev:
+
+volumes:
+  postgres:
