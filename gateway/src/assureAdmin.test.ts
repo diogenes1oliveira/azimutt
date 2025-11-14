@@ -4,7 +4,7 @@ import { spawn, ChildProcess } from 'node:child_process';
 import { Agent, Dispatcher, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { waitForPort } from './waitForIt';
-import { registerUser, tryLogin } from './assureAdmin';
+import { registerUser, tryLogin, updatePasswordInDatabase } from './assureAdmin';
 
 const BACKEND_ROOT = path.resolve(__dirname, '..', '..');
 const DOCKER_COMPOSE_FILE = path.join(BACKEND_ROOT, 'docker-compose.deploy.yml');
@@ -32,11 +32,12 @@ describe('assureAdmin API helpers (integration)', () => {
   let gatewayPort: number;
   let appPort: number;
   let appUrl: string;
+  let directDatabaseUrl: string;
   let previousRejectUnauthorized: string | undefined;
   let previousDispatcher: Dispatcher | undefined;
 
   beforeAll(async () => {
-    await cleanupDockerCompose(true);
+    await cleanupDockerCompose();
     previousRejectUnauthorized = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
     process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
     previousDispatcher = getGlobalDispatcher();
@@ -59,6 +60,7 @@ describe('assureAdmin API helpers (integration)', () => {
 
     composeProcess = startDockerCompose(env);
     appUrl = `http://localhost:${appPort}`;
+    directDatabaseUrl = `postgresql://postgres:password@127.0.0.1:${dbPort}/postgres`;
 
     await waitForPort(`127.0.0.1:${dbPort}`, { timeoutMs: 30_000 });
     await waitForPort(`127.0.0.1:${gatewayPort}`, { timeoutMs: 30_000 });
@@ -68,9 +70,9 @@ describe('assureAdmin API helpers (integration)', () => {
 
   afterAll(async () => {
     if (composeProcess) {
-      await stopDockerCompose(composeProcess);
+      await stopDockerCompose();
     }
-    await cleanupDockerCompose(false);
+    await cleanupDockerCompose();
     if (previousRejectUnauthorized !== undefined) {
       process.env.NODE_TLS_REJECT_UNAUTHORIZED = previousRejectUnauthorized;
     } else {
@@ -85,6 +87,7 @@ describe('assureAdmin API helpers (integration)', () => {
     const email = `admin+${Date.now()}@localhost.com`;
     const password = 'password1234';
     const name = 'Integration Admin';
+    const newPassword = 'password5678';
 
     const loginBefore = await tryLogin(appUrl, email, password);
     expect(loginBefore).toBe(false);
@@ -94,6 +97,15 @@ describe('assureAdmin API helpers (integration)', () => {
 
     const loginAfter = await tryLogin(appUrl, email, password);
     expect(loginAfter).toBe(true);
+
+    const updated = await updatePasswordInDatabase(directDatabaseUrl, email, newPassword);
+    expect(updated).toBe(true);
+
+    const loginWithOldPassword = await tryLogin(appUrl, email, password);
+    expect(loginWithOldPassword).toBe(false);
+
+    const loginWithNewPassword = await tryLogin(appUrl, email, newPassword);
+    expect(loginWithNewPassword).toBe(true);
   });
 });
 
@@ -124,7 +136,7 @@ function startDockerCompose(env: NodeJS.ProcessEnv): ChildProcess {
   return child;
 }
 
-async function stopDockerCompose(child: ChildProcess): Promise<void> {
+async function stopDockerCompose(): Promise<void> {
   await runShellScript(
     [
       `docker compose -f "${DOCKER_COMPOSE_FILE}" -p "${PROJECT_NAME}" kill -s 9 || true`,
@@ -134,7 +146,7 @@ async function stopDockerCompose(child: ChildProcess): Promise<void> {
   );
 }
 
-async function cleanupDockerCompose(_initial: boolean): Promise<void> {
+async function cleanupDockerCompose(): Promise<void> {
   await runShellScript(
     [
       `docker compose -f "${DOCKER_COMPOSE_FILE}" -p "${PROJECT_NAME}" kill -s 9 || true`,

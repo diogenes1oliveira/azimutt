@@ -18,9 +18,13 @@
  *   DATABASE_URL          Connection string for the admin database (optional, needed to change user password)
  */
 
+import bcrypt from 'bcryptjs';
+import { parseDatabaseUrl } from '@azimutt/models';
+import type { Logger } from '@azimutt/utils';
 import { isCliInvocation } from './utils/isCliInvocation';
 import { URLSearchParams } from 'node:url';
 import { waitForHttp } from './waitForIt';
+import { getConnector } from './services/connector';
 
 declare const module: unknown;
 
@@ -29,6 +33,16 @@ const log = {
   info: (message: string) => console.log(`[INFO] ${message}`),
   error: (message: string) => console.error(`[ERROR] ${message}`),
   success: (message: string) => console.log(`[SUCCESS] ${message}`),
+};
+
+const CONNECTOR_APPLICATION = 'assure-admin-cli';
+const DEFAULT_BCRYPT_ROUNDS = 12;
+
+const connectorLogger: Logger = {
+  debug: (message: string) => log.info(`[connector] ${message}`),
+  log: (message: string) => log.info(`[connector] ${message}`),
+  warn: (message: string) => log.error(`[connector] ${message}`),
+  error: (message: string) => log.error(`[connector] ${message}`),
 };
 
 type RegisterUserInput = {
@@ -130,13 +144,124 @@ export async function registerUser(
   }
 }
 
+/**
+ * Update an admin password directly in the database using the configured connector.
+ */
+export async function updatePasswordInDatabase(
+  databaseUrl: string,
+  email: string,
+  password: string,
+): Promise<boolean> {
+  if (!databaseUrl) {
+    log.error('DATABASE_URL is required to update the password directly in the database.');
+    return false;
+  }
+
+  try {
+    const parsedUrl = parseDatabaseUrl(databaseUrl);
+    if (parsedUrl.kind !== 'postgres') {
+      log.error(
+        `Direct password update is only supported for Postgres connections (received ${parsedUrl.kind}).`,
+      );
+      return false;
+    }
+
+    const connector = getConnector(parsedUrl);
+    if (!connector) {
+      log.error('Unable to obtain a connector for the provided DATABASE_URL.');
+      return false;
+    }
+
+    const hashedPassword = hashPassword(password);
+    const now = new Date().toISOString();
+    log.info(`Updating password for "${email}" directly in the database...`);
+
+    const updateResult = await connector.execute(
+      CONNECTOR_APPLICATION,
+      parsedUrl,
+      `
+        UPDATE public.users
+        SET hashed_password = $1,
+            updated_at = $2,
+            confirmed_at = COALESCE(confirmed_at, $2)
+        WHERE email = $3
+        RETURNING id
+      `,
+      [hashedPassword, now, email],
+      { logger: connectorLogger },
+    );
+
+    const userId = extractUserId(updateResult.rows);
+    if (!userId) {
+      log.error(
+        `No user found with email "${email}" when updating password directly in the database.`,
+      );
+      return false;
+    }
+
+    await connector.execute(
+      CONNECTOR_APPLICATION,
+      parsedUrl,
+      'DELETE FROM public.user_tokens WHERE user_id = $1',
+      [userId],
+      { logger: connectorLogger },
+    );
+    log.info(`Password updated and tokens invalidated for "${email}".`);
+    return true;
+  } catch (error) {
+    log.error(`Failed to update password directly in the database: ${formatError(error)}`);
+    return false;
+  }
+}
+
+async function ensureDatabasePassword(
+  databaseUrl: string,
+  email: string,
+  password: string,
+): Promise<boolean> {
+  return await updatePasswordInDatabase(databaseUrl, email, password);
+}
+
 function buildUrl(appUrl: string, path: string): URL {
   const normalized = appUrl.endsWith('/') ? appUrl.slice(0, -1) : appUrl;
   const withProtocol =
     normalized.startsWith('http://') || normalized.startsWith('https://')
       ? normalized
       : `http://${normalized}`;
-  return new URL(path, normalized);
+  return new URL(path, withProtocol);
+}
+
+function hashPassword(password: string): string {
+  return bcrypt.hashSync(password, resolveBcryptRounds());
+}
+
+function resolveBcryptRounds(): number {
+  const env = process.env.BCRYPT_ROUNDS;
+  if (env) {
+    const parsed = Number(env);
+    if (!Number.isNaN(parsed) && parsed >= 4 && parsed <= 15) {
+      return parsed;
+    }
+  }
+  return DEFAULT_BCRYPT_ROUNDS;
+}
+
+function extractUserId(rows: unknown[]): string | undefined {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return undefined;
+  }
+  const [first] = rows;
+  if (typeof first === 'string' || typeof first === 'number') {
+    return String(first);
+  }
+  if (first && typeof first === 'object') {
+    const record = first as Record<string, unknown>;
+    const candidate = record.id ?? record.user_id;
+    if (typeof candidate === 'string' || typeof candidate === 'number') {
+      return String(candidate);
+    }
+  }
+  return undefined;
 }
 
 async function fetchCsrfToken(
@@ -156,18 +281,6 @@ async function fetchCsrfToken(
   const cookies =
     typeof response.headers.getSetCookie === 'function' ? response.headers.getSetCookie() : [];
   return { csrfToken: match[1], cookies };
-}
-
-async function safeJson(response: Response): Promise<Record<string, unknown> | undefined> {
-  try {
-    const data = await response.json();
-    if (data && typeof data === 'object') {
-      return data as Record<string, unknown>;
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function formatError(error: unknown): string {
@@ -254,6 +367,7 @@ async function main(): Promise<void> {
   const adminPassword = process.env.ADMIN_PASSWORD;
   const adminName = process.env.ADMIN_NAME;
   const appUrl = process.env.APP_URL;
+  const databaseUrl = process.env.DATABASE_URL;
 
   log.info('Starting admin user assurance process...');
 
@@ -286,31 +400,81 @@ async function main(): Promise<void> {
   log.info(`Admin name: ${adminName}`);
   log.info('Admin password: [REDACTED]');
   log.info(`APP URL: ${appUrl}`);
+  if (databaseUrl) {
+    log.info('DATABASE_URL is set: admin password can be synchronized directly in the database.');
+  }
 
   try {
-    const canLogin = await tryLogin(appUrl, adminEmail, adminPassword);
-    if (canLogin) {
-      log.success(`Admin user "${adminEmail}" can already login. Nothing to do.`);
-      process.exit(0);
+    let passwordSyncedViaDatabase = false;
+    let loginSuccessful = await tryLogin(appUrl, adminEmail, adminPassword);
+
+    if (!loginSuccessful) {
+      log.info(`Admin user "${adminEmail}" cannot login. Attempting registration...`);
+      const registered = await registerUser(appUrl, {
+        email: adminEmail,
+        name: adminName,
+        password: adminPassword,
+      });
+
+      if (!registered && !databaseUrl) {
+        throw new Error('Registration failed and DATABASE_URL is not configured for fallback.');
+      }
+
+      if (!registered && databaseUrl) {
+        log.info(
+          'Registration failed. Attempting to update the password directly in the database as a fallback.',
+        );
+        passwordSyncedViaDatabase = await ensureDatabasePassword(
+          databaseUrl,
+          adminEmail,
+          adminPassword,
+        );
+        if (!passwordSyncedViaDatabase) {
+          throw new Error(
+            'Registration failed and direct database password update was unsuccessful.',
+          );
+        }
+        loginSuccessful = await tryLogin(appUrl, adminEmail, adminPassword);
+      } else if (registered) {
+        loginSuccessful = await tryLogin(appUrl, adminEmail, adminPassword);
+      }
     }
 
-    log.info(`Admin user "${adminEmail}" cannot login. Attempting registration...`);
-    const registered = await registerUser(appUrl, {
-      email: adminEmail,
-      name: adminName,
-      password: adminPassword,
-    });
-
-    if (!registered) {
-      throw new Error('Registration failed');
+    if (!loginSuccessful && databaseUrl && !passwordSyncedViaDatabase) {
+      log.info('Login still failing. Forcing password update via the database...');
+      passwordSyncedViaDatabase = await ensureDatabasePassword(
+        databaseUrl,
+        adminEmail,
+        adminPassword,
+      );
+      if (passwordSyncedViaDatabase) {
+        loginSuccessful = await tryLogin(appUrl, adminEmail, adminPassword);
+      }
     }
 
-    const canLoginNow = await tryLogin(appUrl, adminEmail, adminPassword);
-    if (!canLoginNow) {
-      throw new Error('User still cannot login after registration');
+    if (!loginSuccessful) {
+      throw new Error('User still cannot login after attempted registration and database sync.');
     }
 
-    log.success(`Admin user "${adminEmail}" registered and login verified.`);
+    if (databaseUrl && !passwordSyncedViaDatabase) {
+      passwordSyncedViaDatabase = await ensureDatabasePassword(
+        databaseUrl,
+        adminEmail,
+        adminPassword,
+      );
+      if (!passwordSyncedViaDatabase) {
+        throw new Error('Unable to synchronize password directly in the database.');
+      }
+      const loginAfterSync = await tryLogin(appUrl, adminEmail, adminPassword);
+      if (!loginAfterSync) {
+        throw new Error('Login failed after synchronizing password directly in the database.');
+      }
+    }
+
+    const successMessage = passwordSyncedViaDatabase
+      ? `Admin user "${adminEmail}" verified via API and password synchronized through DATABASE_URL.`
+      : `Admin user "${adminEmail}" registered and login verified.`;
+    log.success(successMessage);
     process.exit(0);
   } catch (error) {
     log.error(
