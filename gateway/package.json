@@ -17,6 +17,10 @@
   "scripts": {
     "start": "tsx watch ./src/start.ts .env | pino-pretty --colorize",
     "test": "vitest run",
+    "test:cli": "npm run test:pgdump && npm run test:dump-database && npm run test:assure-admin",
+    "test:assure-admin": "vitest run --reporter=default src/assureAdmin.test.ts",
+    "test:pgdump": "vitest run --reporter=default vendor/testPgDumpSh.ts",
+    "test:dump-database": "vitest run --reporter=default src/dumpDatabase.test.ts",
     "test:watch": "vitest watch",
     "lint": "tsc --noEmit && eslint .",
     "lint:fix": "tsc --noEmit && eslint . --fix",
@@ -25,7 +29,8 @@
     "build:docker:prod": "docker build . -t azimutt-gateway --build-arg APP_ENV=production",
     "preview": "node out/start.js",
     "dry-publish": "pnpm run build && pnpm test && pnpm pack",
-    "assure-admin": "tsx src/assureAdmin.ts"
+    "assure-admin": "tsx src/assureAdmin.ts",
+    "dump-database": "tsx src/dumpDatabase.ts"
   },
   "dependencies": {
     "@azimutt/connector-bigquery": "^0.1.2",

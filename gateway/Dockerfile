@@ -1,24 +1,24 @@
-FROM node:18-alpine AS deps
-# Check https://github.com/nodejs/docker-node/tree/b4117f9333da4138b03a546ec926ef50a31506c3#nodealpine to understand why libc6-compat might be needed.
-RUN apk add --no-cache libc6-compat
+FROM node:18-alpine AS builder
 WORKDIR /app
+RUN apk add --no-cache libc6-compat
 COPY package.json package-lock.json ./
 RUN npm install
 
-FROM node:18-alpine AS builder
-ARG APP_ENV
-WORKDIR /app
 COPY . .
-COPY --from=deps /app/node_modules ./node_modules
 RUN npm run build
 
-FROM node:18-alpine AS runner
-RUN apk add --no-cache netcat-openbsd
-WORKDIR /usr/app
-ARG APP_ENV
-COPY --from=builder /app/out ./
+FROM node:18-alpine
+RUN apk add --no-cache netcat-openbsd curl libc6-compat bash
+
+WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm install --prod
+
+COPY --from=builder /app/ ./
+
+ARG PGDUMP_TARGET_MAJOR=12
+RUN apk add --no-cache bash postgresql${PGDUMP_TARGET_MAJOR}-client
+
 USER node
 ENV NODE_ENV="production"
-CMD ["node", "start.js"]
+CMD ["node", "/app/out/start.js"]

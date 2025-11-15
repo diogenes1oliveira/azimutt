@@ -1,0 +1,8 @@
+# all alpine versions
+https://dl-cdn.alpinelinux.org/alpine/v3.15/community/x86_64/postgresql12-client-12.17-r0.apk 12 v3.15
+https://dl-cdn.alpinelinux.org/alpine/v3.15/main/x86_64/postgresql13-client-13.13-r0.apk 13 v3.15
+https://dl-cdn.alpinelinux.org/alpine/v3.15/main/x86_64/postgresql14-client-14.10-r0.apk 14 v3.15
+https://dl-cdn.alpinelinux.org/alpine/v3.18/main/x86_64/postgresql15-client-15.13-r0.apk 15 v3.18
+https://dl-cdn.alpinelinux.org/alpine/edge/community/x86_64/postgresql16-client-16.10-r1.apk 16 edge
+https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/postgresql17-client-17.6-r1.apk 17 edge
+https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/postgresql18-client-18.0-r0.apk 18 edge

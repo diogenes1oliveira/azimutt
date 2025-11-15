@@ -1,0 +1,13 @@
+*
+!/src
+!/vendor
+!/*.json
+!/*.ts
+!/*.mjs
+!/*.yaml
+!/*.sh
+!/Dockerfile
+!/*.yaml
+!/*.md
+!/.npmignore
+!/out

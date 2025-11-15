@@ -51,44 +51,86 @@ type RegisterUserInput = {
   name: string;
 };
 
-/**
- * Try to login through the public API.
- */
-type WaitOptions = { timeoutMs?: number };
+export interface CookieJar {
+  setCookies(rawCookies: string[]): void;
+  getCookies(): string[];
+  getCookieHeader(): string | undefined;
+}
+
+class MemoryCookieJar implements CookieJar {
+  private readonly store = new Map<string, string>();
+
+  constructor(initialCookies?: string[]) {
+    if (initialCookies?.length) {
+      this.setCookies(initialCookies);
+    }
+  }
+
+  setCookies(rawCookies: string[]): void {
+    for (const rawCookie of rawCookies) {
+      const parsed = parseCookie(rawCookie);
+      if (parsed) {
+        this.store.set(parsed.name, parsed.value);
+      }
+    }
+  }
+
+  getCookies(): string[] {
+    return Array.from(this.store.entries()).map(([name, value]) => `${name}=${value}`);
+  }
+
+  getCookieHeader(): string | undefined {
+    const cookies = this.getCookies();
+    return cookies.length > 0 ? cookies.join('; ') : undefined;
+  }
+}
+
+export function createCookieJar(initialCookies?: string[]): CookieJar {
+  return new MemoryCookieJar(initialCookies);
+}
+
+type RequestOptions = { timeoutMs?: number; cookieJar?: CookieJar };
 
 export async function tryLogin(
   appUrl: string,
   email: string,
   password: string,
-  options: WaitOptions = {},
+  options: RequestOptions = {},
 ): Promise<boolean> {
   const loginEndpoint = buildUrl(appUrl, '/login');
   const timeoutMs = resolveTimeoutMs(options.timeoutMs);
   log.info(`Trying to login admin user "${email}" at ${loginEndpoint.toString()} ...`);
   try {
-    const { csrfToken, cookies } = await fetchCsrfToken(loginEndpoint, timeoutMs);
+    const { csrfToken, cookies } = await fetchCsrfToken(
+      loginEndpoint,
+      timeoutMs,
+      options.cookieJar,
+    );
     const form = new URLSearchParams();
     form.set('_csrf_token', csrfToken);
     form.set('user[email]', email);
     form.set('user[password]', password);
     form.set('user[remember_me]', 'false');
 
+    const cookieHeader =
+      options.cookieJar?.getCookieHeader() || (cookies.length > 0 ? cookies.join('; ') : undefined);
     const response = await fetch(loginEndpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
-        ...(cookies.length > 0 ? { Cookie: cookies.join('; ') } : {}),
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
       },
       body: form.toString(),
       redirect: 'manual',
     });
+    setCookiesFromResponse(response, options.cookieJar);
 
     if (response.status === 302 || response.status === 303) {
       log.info('Login succeeded (redirect received).');
       return true;
     }
     const text = await response.text();
-    log.info(`Login failed with status ${response.status}, body="${text.slice(0, 500)}"`);
+    log.info(`Login failed with status ${response.status}, body="${text.slice(0, 10000)}"`);
     return false;
   } catch (error) {
     log.error(`Login request failed: ${formatError(error)}`);
@@ -102,7 +144,7 @@ export async function tryLogin(
 export async function registerUser(
   appUrl: string,
   user: RegisterUserInput,
-  options: WaitOptions = {},
+  options: RequestOptions = {},
 ): Promise<boolean> {
   const registerEndpoint = buildUrl(appUrl, '/register');
   const timeoutMs = resolveTimeoutMs(options.timeoutMs);
@@ -110,7 +152,11 @@ export async function registerUser(
     `Attempting to register admin user "${user.email}" at ${registerEndpoint.toString()} ...`,
   );
   try {
-    const { csrfToken, cookies } = await fetchCsrfToken(registerEndpoint, timeoutMs);
+    const { csrfToken, cookies } = await fetchCsrfToken(
+      registerEndpoint,
+      timeoutMs,
+      options.cookieJar,
+    );
     const form = new URLSearchParams();
     form.set('_csrf_token', csrfToken);
     form.set('user[email]', user.email);
@@ -118,18 +164,21 @@ export async function registerUser(
     form.set('user[password]', user.password);
     form.set('user[password_confirmation]', user.password);
 
+    const cookieHeader =
+      options.cookieJar?.getCookieHeader() || (cookies.length > 0 ? cookies.join('; ') : undefined);
     const response = await fetch(registerEndpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
-        ...(cookies.length > 0 ? { Cookie: cookies.join('; ') } : {}),
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
       },
       body: form.toString(),
       redirect: 'manual',
     });
+    setCookiesFromResponse(response, options.cookieJar);
 
     const body = await response.text();
-    log.info(`Registration response status=${response.status}, body="${body.slice(0, 500)}"`);
+    log.info(`Registration response status=${response.status}, body="${body.slice(0, 5000)}"`);
 
     if (response.ok || response.status === 302 || response.status === 303) {
       log.info('Registration HTTP request succeeded.');
@@ -264,12 +313,57 @@ function extractUserId(rows: unknown[]): string | undefined {
   return undefined;
 }
 
+function setCookiesFromResponse(response: Response, jar?: CookieJar): void {
+  if (!jar) {
+    return;
+  }
+  const setCookieHeaders =
+    typeof response.headers.getSetCookie === 'function' ? response.headers.getSetCookie() : [];
+  jar.setCookies(setCookieHeaders);
+}
+
+function normalizeCookieStrings(rawCookies: string[]): string[] {
+  return rawCookies
+    .map((cookie) => {
+      const parsed = parseCookie(cookie);
+      return parsed ? `${parsed.name}=${parsed.value}` : undefined;
+    })
+    .filter((cookie): cookie is string => Boolean(cookie));
+}
+
+function parseCookie(rawCookie: string): { name: string; value: string } | undefined {
+  if (!rawCookie) {
+    return undefined;
+  }
+  const [pair] = rawCookie.split(';', 1);
+  if (!pair) {
+    return undefined;
+  }
+  const eqIndex = pair.indexOf('=');
+  if (eqIndex <= 0) {
+    return undefined;
+  }
+  const name = pair.slice(0, eqIndex).trim();
+  const value = pair.slice(eqIndex + 1).trim();
+  if (!name) {
+    return undefined;
+  }
+  return { name, value };
+}
+
 async function fetchCsrfToken(
   pageUrl: URL,
   timeoutMs: number,
+  jar?: CookieJar,
 ): Promise<{ csrfToken: string; cookies: string[] }> {
   await waitForHttp(pageUrl.toString(), { timeoutMs });
-  const response = await fetch(pageUrl, { method: 'GET' });
+  const cookieHeader = jar?.getCookieHeader();
+  const response = await fetch(pageUrl, {
+    method: 'GET',
+    headers: {
+      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+    },
+  });
   if (!response.ok) {
     throw new Error(`Failed to fetch ${pageUrl.pathname}: ${response.status}`);
   }
@@ -278,8 +372,12 @@ async function fetchCsrfToken(
   if (!match) {
     throw new Error('Unable to find CSRF token in page');
   }
-  const cookies =
+  const setCookieHeaders =
     typeof response.headers.getSetCookie === 'function' ? response.headers.getSetCookie() : [];
+  if (jar) {
+    jar.setCookies(setCookieHeaders);
+  }
+  const cookies = jar ? jar.getCookies() : normalizeCookieStrings(setCookieHeaders);
   return { csrfToken: match[1], cookies };
 }
 
