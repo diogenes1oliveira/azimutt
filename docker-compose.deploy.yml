@@ -4,7 +4,7 @@ x-net: &x-net
 
 services:
   postgres:
-    image: postgres:17
+    image: postgres:14
     <<: *x-net
     command:
       - postgres
@@ -16,6 +16,7 @@ services:
       - POSTGRES_PASSWORD=password
     volumes:
       - postgres:/var/lib/postgresql/data
+      - ./dumps/:/docker-entrypoint-initdb.d/:ro
     healthcheck:
       test:
         - CMD
@@ -31,8 +32,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      azimutt-gateway:
-        condition: service_healthy
     image: ghcr.io/azimuttapp/azimutt:main
     <<: *x-net
     ports:
@@ -44,7 +43,7 @@ services:
       PORT: "${AZIMUTT_PORT:-15443}"
       HOST: localhost
       SECRET_KEY_BASE: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-      DATABASE_URL: "postgresql://postgres:password@postgres:${POSTGRES_PORT:-5432}/postgres"
+      DATABASE_URL: "postgresql://azimutt:azimutt@postgres:${POSTGRES_PORT:-5432}/azimutt"
       FILE_STORAGE_ADAPTER: "local"
       AUTH_PASSWORD: "true"
       GATEWAY_URL: http://localhost:${AZIMUTT_GATEWAY_PORT:-4177}
@@ -66,6 +65,12 @@ services:
       API_PORT: "${AZIMUTT_GATEWAY_PORT:-4177}"
       CORS_ALLOW_ORIGIN: "http://localhost:${AZIMUTT_PORT:-15443}"
       LOG_LEVEL: "info"
+      APP_URL: http://azimutt:${AZIMUTT_PORT:-15443}
+      ADMIN_EMAIL: admin@dev.localhost
+      ADMIN_PASSWORD: password1234
+      ADMIN_NAME: Admin
+      DATABASE_URL: postgresql://azimutt:azimutt@postgres:${POSTGRES_PORT:-5432}/azimutt
+      APP_STARTUP_TIMEOUT: 30000
     restart: unless-stopped
     healthcheck:
       test:
@@ -78,6 +83,34 @@ services:
       timeout: 2s
       retries: 2
       start_period: 2s
+
+  postgres-backup:
+    profiles:
+      - backup
+    image: postgres:14
+    depends_on:
+      postgres:
+        condition: service_healthy
+    <<: *x-net
+    user: "${USER_UID?error: USER_UID is required}:${USER_GID?error: USER_GID is required}"
+    environment:
+      DATABASE_URL: "postgresql://azimutt:azimutt@postgres:${POSTGRES_PORT:-5432}/azimutt"
+      DATABASE_EXCLUDE_TABLE_DATA: "public.users public.user_tokens"
+      PGDUMP_INTERVAL: "30"
+      PGDUMP_DRY_RUN: "false"
+    entrypoint:
+      - /pgdump.sh
+    command:
+      - --format=plain
+      - --clean
+      - --if-exists
+      - --no-owner
+      - --no-privileges
+      - --file=/dumps/01-dump-azimutt.sql
+      - azimutt
+    volumes:
+      - ./dumps:/dumps
+      - ./gateway/scripts/pgdump.sh:/pgdump.sh:ro
 
 networks:
   dev:

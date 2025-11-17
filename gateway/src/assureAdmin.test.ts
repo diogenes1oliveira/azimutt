@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import * as net from 'node:net';
 import { spawn, ChildProcess } from 'node:child_process';
@@ -21,8 +19,6 @@ const BACKEND_ROOT = path.resolve(__dirname, '..', '..');
 const GATEWAY_ROOT = path.resolve(__dirname, '..');
 const DOCKER_COMPOSE_FILE = path.join(BACKEND_ROOT, 'docker-compose.deploy.yml');
 const PROJECT_NAME = 'azimutt-dev-test';
-const PGDUMP_BIN_PATH = path.join(GATEWAY_ROOT, 'vendor', 'pgdump.sh');
-const POSTGRES_VOLUME_NAME = `${PROJECT_NAME}_postgres`;
 
 async function getFreePort(): Promise<number> {
   return await new Promise((resolve, reject) => {
@@ -132,18 +128,11 @@ describe('assureAdmin API helpers (integration)', () => {
 
     const organizationId = await getFirstOrganizationId(directDatabaseUrl);
 
-    const dumpPath = path.join(os.tmpdir(), `azimutt-dump-${Date.now()}.sql`);
-    await runDumpCli(directDatabaseUrl, dumpPath);
-    await restoreDockerStackFromDump(
-      composeProcess,
-      composeEnv,
-      {
-        dbPort,
-        gatewayPort,
-        appPort,
-      },
-      dumpPath,
-    );
+    await restoreDockerStackFromDump(composeProcess, composeEnv, {
+      dbPort,
+      gatewayPort,
+      appPort,
+    });
 
     const organizationIdAfterRestore = await getFirstOrganizationId(directDatabaseUrl);
     expect(organizationIdAfterRestore).toEqual(organizationId);
@@ -205,6 +194,13 @@ async function stopDockerCompose(): Promise<void> {
 }
 
 async function cleanupDockerCompose(): Promise<void> {
+  // First, gracefully stop postgres-backup to allow it to perform final dump
+  await runShellScript(
+    `docker compose -f "${DOCKER_COMPOSE_FILE}" -p "${PROJECT_NAME}" stop postgres-backup || true`,
+  );
+  // Wait a bit for the final dump to complete
+  await sleep(5000);
+  // Now kill everything and clean up
   await runShellScript(
     [
       `docker compose -f "${DOCKER_COMPOSE_FILE}" -p "${PROJECT_NAME}" kill -s 9 || true`,
@@ -254,13 +250,11 @@ async function restoreDockerStackFromDump(
   current: ChildProcess | undefined,
   env: NodeJS.ProcessEnv,
   ports: Ports,
-  dumpPath: string,
 ): Promise<ChildProcess> {
   if (current) {
     await stopDockerCompose();
   }
   await cleanupDockerCompose();
-  await initializePostgresVolumeFromDump(env, dumpPath);
   const child = startDockerCompose(env);
   await waitForServices(ports);
   return child;
@@ -271,32 +265,6 @@ async function waitForServices({ dbPort, gatewayPort, appPort }: Ports): Promise
   await waitForPort(`127.0.0.1:${gatewayPort}`, { timeoutMs: 30_000 });
   await waitForPort(`127.0.0.1:${appPort}`, { timeoutMs: 30_000 });
   await sleep(10_000);
-}
-
-async function runDumpCli(databaseUrl: string, dumpPath: string): Promise<void> {
-  await fs.promises.mkdir(path.dirname(dumpPath), { recursive: true });
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn('npx', ['tsx', 'src/dumpDatabase.ts', '--output', dumpPath], {
-      cwd: GATEWAY_ROOT,
-      env: {
-        ...process.env,
-        DATABASE_URL: databaseUrl,
-        PGDUMP_TARGET_MAJOR: '17',
-        PGDUMP_BIN_PATH,
-        PGDUMP_DOCKER_TAG: 'azimutt-pgdump-client:17',
-        PGDUMP_DOCKERFILE: path.join(GATEWAY_ROOT, 'Dockerfile'),
-      },
-      stdio: 'inherit',
-    });
-    child.once('error', (error) => reject(error));
-    child.once('exit', (code) => {
-      if (code === 0) {
-        resolve();
-      } else {
-        reject(new Error(`dumpDatabase exited with code ${code ?? 'unknown'}`));
-      }
-    });
-  });
 }
 
 const connectorLogger: Logger = {
@@ -367,67 +335,4 @@ async function checkOrganizationEndpoint(
     },
   });
   return response.ok;
-}
-
-async function initializePostgresVolumeFromDump(
-  env: NodeJS.ProcessEnv,
-  dumpPath: string,
-): Promise<void> {
-  const containerName = `${PROJECT_NAME}-postgres-restore`;
-  const dumpMount = `${dumpPath}:/docker-entrypoint-initdb.d/azimutt-restore.sql:ro`;
-  const dataVolume = `${POSTGRES_VOLUME_NAME}`;
-  const pgPort = env.POSTGRES_PORT ?? '5432';
-
-  await runDockerCommand(
-    [
-      'run',
-      '--detach',
-      '--name',
-      containerName,
-      '--volume',
-      dumpMount,
-      '--volume',
-      `${dataVolume}:/var/lib/postgresql/data`,
-      '--publish',
-      `${pgPort}:${pgPort}`,
-      '-e',
-      'POSTGRES_PASSWORD=password',
-      'postgres:17',
-      'postgres',
-      '-c',
-      `port=${pgPort}`,
-    ],
-    'failed to start postgres restore container',
-  );
-
-  try {
-    await waitForPort(`127.0.0.1:${pgPort}`, { timeoutMs: 30_000 });
-    await runDockerCommand(
-      ['kill', '--signal=TERM', containerName],
-      'failed to stop restore container',
-    );
-    await runDockerCommand(['wait', containerName], 'failed to wait for restore container exit');
-  } finally {
-    await runDockerCommand(['rm', '-f', containerName], 'failed to remove restore container', {
-      ignoreFailure: true,
-    });
-  }
-}
-
-async function runDockerCommand(
-  args: string[],
-  errorMessage: string,
-  options: { ignoreFailure?: boolean } = {},
-): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn('docker', args, { cwd: BACKEND_ROOT, stdio: 'inherit' });
-    child.once('error', (error) => reject(error));
-    child.once('exit', (code) => {
-      if (code === 0 || options.ignoreFailure) {
-        resolve();
-      } else {
-        reject(new Error(`${errorMessage} (exit code ${code ?? 'unknown'})`));
-      }
-    });
-  });
 }

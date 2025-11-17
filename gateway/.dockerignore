@@ -11,3 +11,5 @@
 !/*.md
 !/.npmignore
 !/out
+!/docker-entrypoint-init.d
+!/docker-entrypoint.sh

@@ -1,0 +1,3 @@
+CREATE USER azimutt WITH PASSWORD 'azimutt';
+CREATE DATABASE azimutt WITH OWNER azimutt;
+GRANT ALL PRIVILEGES ON DATABASE azimutt TO azimutt;
